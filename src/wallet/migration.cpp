@@ -392,7 +392,6 @@ util::Result<void> CWallet::ApplyMigrationData(WalletBatch& local_wallet_batch, 
         // to any of the created wallets (watch-only, solvable).
         // Means that no inferred descriptor maps to the stored entry. Which mustn't happen.
         if (require_transfer && !copied) {
-
             // Skip invalid/non-watched scripts that will not be migrated
             if (not_migrated_dests.contains(dest)) {
                 dests_to_delete.push_back(dest);
@@ -417,14 +416,6 @@ util::Result<void> CWallet::ApplyMigrationData(WalletBatch& local_wallet_batch, 
                 return util::Error{_("Error: Unable to remove watchonly address book data")};
             }
         }
-    }
-
-    // If there was no key material in the main wallet, there should be no records on it anymore.
-    // This wallet will be discarded at the end of the process. Only wallets that contain the
-    // migrated records will be presented to the user.
-    if (!has_spendable_material) {
-        if (!m_address_book.empty()) return util::Error{_("Error: Not all address book records were migrated")};
-        if (!mapWallet.empty()) return util::Error{_("Error: Not all transaction records were migrated")};
     }
 
     return {}; // all good
@@ -458,8 +449,8 @@ bool DoMigration(CWallet& wallet, WalletContext& context, bilingual_str& error, 
         }
 
         const auto fn_create_wallet = [&context, &options, &empty_context, load_on_startup](const std::string& wallet_name,
-                                                                           const std::vector<std::pair<std::string, int64_t>>& descs_to_import,
-                                                                           std::shared_ptr<CWallet>& out_wallet, bilingual_str& error) {
+                                                                                            const std::vector<std::pair<std::string, int64_t>>& descs_to_import,
+                                                                                            std::shared_ptr<CWallet>& out_wallet, bilingual_str& error) {
             try {
                 DatabaseStatus status;
                 std::vector<bilingual_str> warnings;
@@ -481,7 +472,7 @@ bool DoMigration(CWallet& wallet, WalletContext& context, bilingual_str& error, 
                     // Parse the descriptor
                     FlatSigningProvider keys;
                     std::string parse_err;
-                    std::vector<std::unique_ptr<Descriptor>> descs = Parse(desc_str, keys, parse_err, /*require_checksum=*/ true);
+                    std::vector<std::unique_ptr<Descriptor>> descs = Parse(desc_str, keys, parse_err, /*require_checksum=*/true);
                     // LegacyDataSPKM should not produce invalid, multipath, or ranged watch-only descriptors.
                     assert(descs.size() == 1);
                     assert(!descs.at(0)->IsRange());
@@ -511,20 +502,39 @@ bool DoMigration(CWallet& wallet, WalletContext& context, bilingual_str& error, 
         if (data->solvable_descs.size() > 0) {
             wallet.WalletLogPrintf("Making a new watchonly wallet containing the unwatched solvable scripts");
             bool ret = fn_create_wallet(/*wallet_name=*/MigrationPrefixName(wallet) + "_solvables", data->solvable_descs, /*out_wallet=*/data->solvable_wallet, error);
-            res.solvables_wallet = data->solvable_wallet;  // always set just so it can be cleaned up later
+            res.solvables_wallet = data->solvable_wallet; // always set just so it can be cleaned up later
             if (!ret) return false;
         }
     }
 
-    // Add the descriptors to the wallet, remove the LegacyDataSPKM, and clean up transactions and address book data
-    return RunWithinTxn(wallet.GetDatabase(), /*process_desc=*/"apply migration process", [&](WalletBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet){
-        if (auto res_migration = wallet.ApplyMigrationData(batch, *data); !res_migration) {
-            error = util::ErrorString(res_migration);
+    const bool has_spendable_material = !data->desc_spkms.empty() || data->master_key.key.IsValid();
+
+    // Add the descriptors to the wallet, remove the LegacyDataSPKM, and clean up transactions and address book data.
+    if (!RunWithinTxn(wallet.GetDatabase(), /*process_desc=*/"apply migration process", [&](WalletBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet) {
+            auto res_migration = wallet.ApplyMigrationData(batch, *data);
+            if (!res_migration) error = util::ErrorString(res_migration);
+            return res_migration.has_value();
+        })) {
+        return false;
+    }
+
+    // If there was no key material in the main wallet, there should be no records on it anymore.
+    // This wallet will be discarded at the end of the process. Only wallets that contain the
+    // migrated records will be presented to the user.
+    if (!has_spendable_material) {
+        if (!wallet.m_address_book.empty()) {
+            error = _("Error: Not all address book records were migrated");
             return false;
         }
-        wallet.WalletLogPrintf("Wallet migration complete.");
-        return true;
-    });
+
+        if (!wallet.mapWallet.empty()) {
+            error = _("Error: Not all transaction records were migrated");
+            return false;
+        }
+    }
+
+    wallet.WalletLogPrintf("Wallet migration complete.");
+    return true;
 }
 
 util::Result<MigrationResult> MigrateLegacyToDescriptor(const std::string& wallet_name, const SecureString& passphrase, WalletContext& context, bool load_wallet)
@@ -691,7 +701,8 @@ util::Result<MigrationResult> MigrateLegacyToDescriptor(std::shared_ptr<CWallet>
                     wallet = LoadWallet(context, wallet_name, /*load_on_start=*/std::nullopt, options, status, error, warnings);
                     if (!wallet) {
                         LogError("Failed to load wallet '%s' after migration. Rolling back migration to preserve consistency. "
-                                 "Error cause: %s\n", wallet_name, error.original);
+                                 "Error cause: %s\n",
+                                 wallet_name, error.original);
                         success = false;
                         break;
                     }
